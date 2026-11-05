@@ -40,17 +40,13 @@ module ale_manager
   use space, only : space_t
   use ax_product, only : ax_t, ax_helm_allocator
   use krylov, only : ksp_t, ksp_monitor_t, krylov_solver_factory
-  use precon, only : pc_t, precon_allocator, precon_destroy
+  use precon, only : pc_t, precon_factory
   use bc_list, only : bc_list_t
   use checkpoint, only : chkp_t
+  use checkpoint_payload, only : checkpoint_payload_t
   use zero_dirichlet, only : zero_dirichlet_t
   use gather_scatter, only : gs_t, GS_OP_ADD
   use dofmap, only : dofmap_t
-  use jacobi, only : jacobi_t
-  use hsmg, only : hsmg_t
-  use phmg, only : phmg_t
-  use device_jacobi, only : device_jacobi_t
-  use sx_jacobi, only : sx_jacobi_t
   use profiler, only : profiler_start_region, profiler_end_region
   use file, only : file_t
   use logger, only : neko_log, LOG_SIZE
@@ -179,17 +175,17 @@ contains
   !> Sets up solver, registers fields, solves for base shape, etc.
   subroutine ale_manager_init(this, coef, json, user, chkp)
     class(ale_manager_t), intent(inout), target :: this
-    type(coef_t), intent(inout) :: coef
+    type(coef_t), target, intent(inout) :: coef
     type(json_file), intent(inout) :: json
     type(user_t), intent(in) :: user
     type(chkp_t), intent(inout) :: chkp
     type(json_file) :: body_sub, bc_subdict
-    type(json_file) :: precon_params
+    type(json_file) :: precon_params, solver_params
     type(time_state_t) :: t_init
     integer, allocatable :: zone_indices(:)
     integer :: time_order
     integer :: n_moving_zones
-    integer :: z, tmp_int, ksp_max_iter
+    integer :: z, tmp_int
     integer, allocatable :: moving_zone_ids(:)
     integer :: i, j, k, n_bcs, n, n_bodies
     real(kind=rp), allocatable :: tmp_vec(:)
@@ -205,7 +201,7 @@ contains
     logical :: found_zone
     logical :: has_user_rigid_kin, has_user_mesh_vel
     logical :: has_builtin_osc, has_builtin_rot, is_rot_active
-    logical :: res_monitor, import_base_shapes
+    logical :: import_base_shapes
 
     if (json%valid_path('case.fluid.ale')) then
        call json_get(json, 'case.fluid.ale.enabled', this%active)
@@ -228,14 +224,6 @@ contains
        end if
        if (oifs) then
           call neko_error("ALE not currently supported with OIFS.")
-       end if
-       if (json%valid_path('case.checkpoint_format')) then
-          call json_get(json, 'case.checkpoint_format', tmp_str)
-          if (trim(tmp_str) /= 'chkp') then
-             call neko_error("ALE is not supported with the '" // &
-                  trim(tmp_str) // &
-                  "' checkpoint format. Please use 'chkp'.")
-          end if
        end if
        neko_ale => this
     end if
@@ -261,9 +249,9 @@ contains
     call this%y_ref%init(coef%dof, "y_ref")
     call this%z_ref%init(coef%dof, "z_ref")
 
-    call copy(this%x_ref%x, coef%dof%x, n)
-    call copy(this%y_ref%x, coef%dof%y, n)
-    call copy(this%z_ref%x, coef%dof%z, n)
+    call copy(this%x_ref%x, coef%dof%x%x, n)
+    call copy(this%y_ref%x, coef%dof%y%x, n)
+    call copy(this%z_ref%x, coef%dof%z%x, n)
 
     ! Sync to device
     if (NEKO_BCKND_DEVICE .eq. 1) then
@@ -301,7 +289,7 @@ contains
     this%wm_z => neko_registry%get_field('wm_z')
 
     call get_ale_solver_params_json(this, json, ksp_solver, precon_type, &
-         precon_params, abstol, ksp_max_iter, res_monitor, import_base_shapes)
+         precon_params, abstol, import_base_shapes, solver_params)
 
     ! Mark BCs
     call this%bc_moving%init_from_components(coef)
@@ -810,8 +798,7 @@ contains
 
     ! Find the smooth blending function for mesh displacement.
     call this%solve_base_mesh_displacement(coef, json, import_base_shapes, &
-         abstol, ksp_solver, ksp_max_iter, &
-         precon_type, precon_params, res_monitor)
+         solver_params, precon_type, precon_params)
 
     ! If we are restarting, we skip this. It will be handled
     ! properly by chkp file.
@@ -848,8 +835,7 @@ contains
   !> It finds a smooth blending function for mesh deformation.
   !> For body i: phi_i = 1 on body i zones, phi_i = 0 on all other boundaries.
   subroutine solve_base_mesh_displacement(this, coef, json, &
-       import_base_shapes, abstol, ksp_solver, ksp_max_iter, precon_type, &
-       precon_params, res_monitor)
+       import_base_shapes, solver_params, precon_type, precon_params)
     class(ale_manager_t), intent(inout), target :: this
     class(ax_t), allocatable :: Ax
     class(ksp_t), allocatable :: ksp
@@ -857,10 +843,8 @@ contains
     type(coef_t), intent(inout) :: coef
     type(json_file), intent(inout) :: json
     logical, intent(in) :: import_base_shapes
-    real(kind=rp), intent(in) :: abstol
-    logical, intent(in) :: res_monitor
-    character(len=*), intent(in) :: ksp_solver, precon_type
-    integer, intent(in) :: ksp_max_iter
+    type(json_file), intent(inout) :: solver_params
+    character(len=*), intent(in) :: precon_type
     type(json_file), intent(inout) :: precon_params
     type(file_t) :: phi_file
     type(field_t), pointer :: phi_ptr => null()
@@ -919,10 +903,9 @@ contains
     n = coef%dof%size()
 
     call ax_helm_allocator(Ax, type_name = "standard")
-    call krylov_solver_factory(ksp, n, ksp_solver, &
-         ksp_max_iter, abstol, monitor = res_monitor)
-    call ale_precon_factory(pc, ksp, coef, coef%dof, &
-         coef%gs_h, this%bc_list, precon_type, precon_params)
+    call krylov_solver_factory(ksp, n, solver_params)
+    call ale_precon_factory(pc, ksp, coef, this%bc_list, precon_type, &
+         precon_params)
 
     ! Save original h1/h2
     h1_restore = coef%h1
@@ -1154,13 +1137,16 @@ contains
 
     if (allocated(h1_restore)) deallocate(h1_restore)
     if (allocated(h2_restore)) deallocate(h2_restore)
-    if (allocated(Ax)) deallocate(Ax)
+    if (allocated(Ax)) then
+       call Ax%free()
+       deallocate(Ax)
+    end if
     if (allocated(ksp)) then
        call ksp%free()
        deallocate(ksp)
     end if
     if (allocated(pc)) then
-       call precon_destroy(pc)
+       call pc%free()
        deallocate(pc)
     end if
 
@@ -1348,9 +1334,9 @@ contains
     case ('built-in')
 
        do concurrent (i = 1:n)
-          x = coef%dof%x(i, 1, 1, 1)
-          y = coef%dof%y(i, 1, 1, 1)
-          z = coef%dof%z(i, 1, 1, 1)
+          x = coef%dof%x%x(i, 1, 1, 1)
+          y = coef%dof%y%x(i, 1, 1, 1)
+          z = coef%dof%z%x(i, 1, 1, 1)
 
           max_added_stiff = 0.0_rp
 
@@ -1516,28 +1502,15 @@ contains
   end subroutine ale_manager_free
 
   !> Factory for ALE Preconditioner
-  subroutine ale_precon_factory(pc, ksp, coef, dof, gs, bclst, pctype, params)
+  subroutine ale_precon_factory(pc, ksp, coef, bclst, pctype, json)
     class(pc_t), allocatable, target, intent(inout) :: pc
     class(ksp_t), target, intent(inout) :: ksp
     type(coef_t), target, intent(in) :: coef
-    type(dofmap_t), target, intent(in) :: dof
-    type(gs_t), target, intent(inout) :: gs
     type(bc_list_t), target, intent(inout) :: bclst
     character(len=*), intent(in) :: pctype
-    type(json_file), intent(inout) :: params
-    call precon_allocator(pc, pctype)
-    select type (pcp => pc)
-    type is (jacobi_t)
-       call pcp%init(coef, dof, gs)
-    type is (sx_jacobi_t)
-       call pcp%init(coef, dof, gs)
-    type is (device_jacobi_t)
-       call pcp%init(coef, dof, gs)
-    type is (hsmg_t)
-       call pcp%init(coef, bclst, params)
-    type is (phmg_t)
-       call pcp%init(coef, bclst, params)
-    end select
+    type(json_file), intent(inout) :: json
+
+    call precon_factory(pc, pctype, coef, bclst, json)
     call ksp%set_pc(pc)
   end subroutine ale_precon_factory
 
@@ -1653,28 +1626,19 @@ contains
        call this%wm_y%copy_from(HOST_TO_DEVICE, sync = .false.)
        call this%wm_z%copy_from(HOST_TO_DEVICE, sync = .false.)
 
-       call this%wm_x_lag%lf(1)%copy_from(HOST_TO_DEVICE, &
-            sync = .false.)
-       call this%wm_x_lag%lf(2)%copy_from(HOST_TO_DEVICE, &
-            sync = .false.)
+       call this%wm_x_lag%lf(1)%copy_from(HOST_TO_DEVICE, sync = .false.)
+       call this%wm_x_lag%lf(2)%copy_from(HOST_TO_DEVICE, sync = .false.)
 
-       call this%wm_y_lag%lf(1)%copy_from(HOST_TO_DEVICE, &
-            sync = .false.)
-       call this%wm_y_lag%lf(2)%copy_from(HOST_TO_DEVICE, &
-            sync = .false.)
+       call this%wm_y_lag%lf(1)%copy_from(HOST_TO_DEVICE, sync = .false.)
+       call this%wm_y_lag%lf(2)%copy_from(HOST_TO_DEVICE, sync = .false.)
 
-       call this%wm_z_lag%lf(1)%copy_from(HOST_TO_DEVICE, &
-            sync = .false.)
-       call this%wm_z_lag%lf(2)%copy_from(HOST_TO_DEVICE, &
-            sync = .false.)
+       call this%wm_z_lag%lf(1)%copy_from(HOST_TO_DEVICE, sync = .false.)
+       call this%wm_z_lag%lf(2)%copy_from(HOST_TO_DEVICE, sync = .false.)
 
-       if (c_associated(coef%dof%x_d)) then
-          call device_memcpy(coef%dof%x, coef%dof%x_d, &
-               size(coef%dof%x), HOST_TO_DEVICE, sync = .false.)
-          call device_memcpy(coef%dof%y, coef%dof%y_d, &
-               size(coef%dof%y), HOST_TO_DEVICE, sync = .false.)
-          call device_memcpy(coef%dof%z, coef%dof%z_d, &
-               size(coef%dof%z), HOST_TO_DEVICE, sync = .false.)
+       if (c_associated(coef%dof%x%x_d)) then
+          call coef%dof%x%copy_from(HOST_TO_DEVICE, sync = .false.)
+          call coef%dof%y%copy_from(HOST_TO_DEVICE, sync = .false.)
+          call coef%dof%z%copy_from(HOST_TO_DEVICE, sync = .false.)
        end if
 
        if (c_associated(coef%Blag_d)) then
@@ -1957,11 +1921,11 @@ contains
 
     if (NEKO_BCKND_DEVICE .eq. 1) then
        associate(mesh => coef%dof)
-         call device_memcpy(mesh%x, mesh%x_d, mesh%size(), &
+         call device_memcpy(mesh%x%x, mesh%x%x_d, mesh%size(), &
               DEVICE_TO_HOST, sync = .false.)
-         call device_memcpy(mesh%y, mesh%y_d, mesh%size(), &
+         call device_memcpy(mesh%y%x, mesh%y%x_d, mesh%size(), &
               DEVICE_TO_HOST, sync = .false.)
-         call device_memcpy(mesh%z, mesh%z_d, mesh%size(), &
+         call device_memcpy(mesh%z%x, mesh%z%x_d, mesh%size(), &
               DEVICE_TO_HOST, sync = .false.)
        end associate
     end if
@@ -2210,16 +2174,15 @@ contains
   end subroutine ghost_tracker_coord_step
 
   subroutine get_ale_solver_params_json(this, json, ksp_solver, precon_type, &
-       precon_params, abstol, ksp_max_iter, res_monitor, import_base_shapes)
+       precon_params, abstol, import_base_shapes, solver_params)
     class(ale_manager_t), intent(inout) :: this
     type(json_file), intent(inout) :: json
     character(len=:), allocatable, intent(inout) :: ksp_solver
     character(len=:), allocatable, intent(inout) :: precon_type
     type(json_file), intent(inout) :: precon_params
     real(kind=rp), intent(out) :: abstol
-    integer, intent(out) :: ksp_max_iter
-    logical, intent(out) :: res_monitor
     logical, intent(out) :: import_base_shapes
+    type(json_file), intent(inout) :: solver_params
     logical :: tmp_logical
     character(len=:), allocatable :: tmp_str
 
@@ -2243,10 +2206,8 @@ contains
 
     call json_get_or_default(json, &
          'case.fluid.ale.solver.absolute_tolerance', abstol, 1.0e-10_rp)
-    call json_get_or_default(json, 'case.fluid.ale.solver.monitor', &
-         res_monitor, .false.)
-    call json_get_or_default(json, 'case.fluid.ale.solver.max_iterations', &
-         ksp_max_iter, 10000)
+
+    call json_get(json, 'case.fluid.ale.solver', solver_params)
 
     if (json%valid_path('case.fluid.ale.solver.output_base_shape')) then
        call json%get('case.fluid.ale.solver.output_base_shape', tmp_logical)
@@ -2268,26 +2229,41 @@ contains
   end subroutine get_ale_solver_params_json
 
   ! Register ALE fields for checkpointing.
+  !! @param coef Coefficients containing the mesh-dependent arrays.
+  !! @param checkpoint Checkpoint in which to register the ALE payload.
   subroutine register_checkpoint_fields(this, coef, checkpoint)
     class(ale_manager_t), intent(inout), target :: this
-    type(coef_t), intent(inout) :: coef
+    type(coef_t), target, intent(inout) :: coef
     type(chkp_t), intent(inout) :: checkpoint
-    integer :: i
+    type(checkpoint_payload_t), pointer :: payload
 
     if (.not. this%active) return
 
-    ! Add checkpoint data for ALE.
-    call checkpoint%add_ale(coef%dof%x, coef%dof%y, &
-         coef%dof%z, coef%dof%x_d, coef%dof%y_d, &
-         coef%dof%z_d, &
-         coef%Blag, coef%Blaglag, coef%Blag_d, coef%Blaglag_d, &
-         this%wm_x, this%wm_y, this%wm_z, &
-         this%wm_x_lag, this%wm_y_lag, &
-         this%wm_z_lag, &
-         this%global_pivot_pos, &
-         this%global_pivot_vel_lag, &
-         this%global_basis_pos, &
-         this%global_basis_vel_lag)
+    payload => checkpoint%add_payload("ale")
+    call payload%add_field(this%wm_x)
+    call payload%add_field(this%wm_y)
+    call payload%add_field(this%wm_z)
+    call payload%add_series(this%wm_x_lag)
+    call payload%add_series(this%wm_y_lag)
+    call payload%add_series(this%wm_z_lag)
+    call payload%add_mesh_array("mesh_x", coef%dof%x%x, coef%msh, coef%Xh, &
+         coef%dof%x%x_d)
+    call payload%add_mesh_array("mesh_y", coef%dof%y%x, coef%msh, coef%Xh, &
+         coef%dof%y%x_d)
+    call payload%add_mesh_array("mesh_z", coef%dof%z%x, coef%msh, coef%Xh, &
+         coef%dof%z%x_d)
+    call payload%add_mesh_array("B_lag", coef%Blag, coef%msh, coef%Xh, &
+         coef%Blag_d)
+    call payload%add_mesh_array("B_laglag", coef%Blaglag, coef%msh, &
+         coef%Xh, coef%Blaglag_d)
+    call payload%add_array("pivot_position", this%global_pivot_pos, &
+         replicated = .true.)
+    call payload%add_array("pivot_velocity_lag", &
+         this%global_pivot_vel_lag, replicated = .true.)
+    call payload%add_array("basis_position", this%global_basis_pos, &
+         replicated = .true.)
+    call payload%add_array("basis_velocity_lag", &
+         this%global_basis_vel_lag, replicated = .true.)
 
   end subroutine register_checkpoint_fields
 end module ale_manager

@@ -49,10 +49,10 @@ module vtkhdf_file
        MPI_IN_PLACE, MPI_INTEGER, MPI_SUM, MPI_MAX, MPI_Comm_size, MPI_Exscan, &
        MPI_Barrier, MPI_Bcast, MPI_LOGICAL
   use vtk, only : vtk_ordering
+  use hdf5_session, only : hdf5_session_init, hdf5_session_finalize
 #ifdef HAVE_HDF5
   use hdf5, only : &
        hid_t, hsize_t, size_t, &
-       h5open_f, h5close_f, &
        h5fcreate_f, h5fopen_f, h5fclose_f, h5fflush_f, h5fget_obj_count_f, &
        H5F_OBJ_ALL_F, H5F_SCOPE_GLOBAL_F, &
        h5gcreate_f, h5gopen_f, h5gclose_f, &
@@ -233,7 +233,7 @@ contains
     mpi_info = MPI_INFO_NULL%mpi_val
     mpi_comm = NEKO_COMM%mpi_val
 
-    call h5open_f(ierr)
+    call hdf5_session_init()
     call h5pcreate_f(H5P_FILE_ACCESS_F, plist_id, ierr)
     call h5pset_fapl_mpio_f(plist_id, mpi_comm, mpi_info, ierr)
 
@@ -314,7 +314,7 @@ contains
     end block
     call h5fflush_f(file_id, H5F_SCOPE_GLOBAL_F, ierr)
     call h5fclose_f(file_id, ierr)
-    call h5close_f(ierr)
+    call hdf5_session_finalize()
 
     call fields%free()
 
@@ -478,9 +478,9 @@ contains
               real(kind=dp) :: x, y, z
               idx = nonlinear_index(local_idx, lx, ly, lz)
 
-              x = real(dof%x(idx(1), idx(2), idx(3), idx(4)), dp)
-              y = real(dof%y(idx(1), idx(2), idx(3), idx(4)), dp)
-              z = real(dof%z(idx(1), idx(2), idx(3), idx(4)), dp)
+              x = real(dof%x%x(idx(1), idx(2), idx(3), idx(4)), dp)
+              y = real(dof%y%x(idx(1), idx(2), idx(3), idx(4)), dp)
+              z = real(dof%z%x(idx(1), idx(2), idx(3), idx(4)), dp)
 
               coords(1, local_idx) = x
               coords(2, local_idx) = y
@@ -1026,47 +1026,6 @@ contains
     end if
 
     ! ------------------------------------------------------------------------ !
-    ! Add attributes to the PointData
-
-    do i = 1, fields_written
-       field_name = name_list(i)
-       is_vector = vector_list(i)
-       pd_dims1 = 1_hsize_t
-
-       call h5gopen_f(vtkhdf_grp, "PointData", pointdata_grp, ierr)
-       call h5dopen_f(pointdata_grp, trim(field_name), dset_id, ierr)
-
-       call h5aexists_f(dset_id, "Attribute", exists, ierr)
-       if (exists) then
-          call h5dclose_f(dset_id, ierr)
-          call h5gclose_f(pointdata_grp, ierr)
-          cycle
-       end if
-
-       ! Write the attribute what this PointData represents
-       call h5screate_f(H5S_SCALAR_F, filespace, ierr)
-
-       call h5tcopy_f(H5T_FORTRAN_S1, H5T_NEKO_STRING, ierr)
-       call h5tset_size_f(H5T_NEKO_STRING, int(6, size_t), ierr)
-       call h5tset_strpad_f(H5T_NEKO_STRING, H5T_STR_NULLTERM_F, ierr)
-
-       call h5acreate_f(dset_id, "Attribute", H5T_NEKO_STRING, filespace, &
-            attr_id, ierr)
-       if (is_vector) then
-          call h5awrite_f(attr_id, H5T_NEKO_STRING, ["Vector"], pd_dims1, ierr)
-       else
-          call h5awrite_f(attr_id, H5T_NEKO_STRING, ["Scalar"], pd_dims1, ierr)
-       end if
-
-       call h5aclose_f(attr_id, ierr)
-       call h5tclose_f(H5T_NEKO_STRING, ierr)
-       call h5sclose_f(filespace, ierr)
-       call h5dclose_f(dset_id, ierr)
-       call h5gclose_f(pointdata_grp, ierr)
-
-    end do
-
-    ! ------------------------------------------------------------------------ !
     ! Cleanup before returning
 
     deallocate(name_list)
@@ -1436,7 +1395,23 @@ contains
     call h5dcreate_f(hdf_root, trim(name), precision_hdf, filespace, dset_id, &
          ierr)
 
-    if (precision_local .eq. sp) then
+    if (precision_local .eq. rp) then
+       ! Perform direct write for each component seperatly to avoid extra memory
+       ! allocation
+       call h5dwrite_f(dset_id, precision_hdf, u, dcount, ierr, &
+            file_space_id = filespace, mem_space_id = memspace, &
+            xfer_prp = xf_id)
+       call h5sselect_hyperslab_f(filespace, H5S_SELECT_SET_F, &
+            [1_hsize_t, doffset(2)], [1_hsize_t, dcount(2)], ierr)
+       call h5dwrite_f(dset_id, precision_hdf, v, dcount, ierr, &
+            file_space_id = filespace, mem_space_id = memspace, &
+            xfer_prp = xf_id)
+       call h5sselect_hyperslab_f(filespace, H5S_SELECT_SET_F, &
+            [2_hsize_t, doffset(2)], [1_hsize_t, dcount(2)], ierr)
+       call h5dwrite_f(dset_id, precision_hdf, w, dcount, ierr, &
+            file_space_id = filespace, mem_space_id = memspace, &
+            xfer_prp = xf_id)
+    else if (precision_local .eq. sp) then
        block
          real(kind=sp), allocatable :: f(:,:)
 
@@ -1518,7 +1493,7 @@ contains
     mpi_info = MPI_INFO_NULL%mpi_val
     mpi_comm = NEKO_COMM%mpi_val
 
-    call h5open_f(ierr)
+    call hdf5_session_init()
     call h5pcreate_f(H5P_FILE_ACCESS_F, plist_id, ierr)
     call h5pset_fapl_mpio_f(plist_id, mpi_comm, mpi_info, ierr)
 
@@ -1555,7 +1530,7 @@ contains
     call h5gclose_f(vtkhdf_grp, ierr)
     call h5fclose_f(file_id, ierr)
     call h5pclose_f(plist_id, ierr)
-    call h5close_f(ierr)
+    call hdf5_session_finalize()
 
     call fields%free()
 
