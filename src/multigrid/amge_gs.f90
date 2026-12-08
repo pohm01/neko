@@ -53,7 +53,7 @@
 module amge_gs
   use num_types, only : i4, i8, rp
   use dofmap, only : dofmap_t
-  use gather_scatter, only : gs_t, GS_OP_ADD, gs_schedule, gs_comm_alloc_init, &
+  use gather_scatter, only : gs_t, GS_OP_ADD, gs_schedule, gs_comm_alloc, &
        GS_COMM_MPI, GS_COMM_MPIGPU
   use neko_config, only : NEKO_DEVICE_MPI
   use, intrinsic :: iso_c_binding, only : c_ptr, C_NULL_PTR
@@ -400,7 +400,8 @@ contains
        call gs%shared_dofs%set(gid8, idx)
     end do
 
-    call gs_comm_alloc_init(gs%comm, comm_bcknd_)
+    call gs_comm_alloc(gs%comm, comm_bcknd_)
+    call gs%comm%init_dofs()
     call gs_schedule(gs)
   end subroutine amge_gs_map_init_comm
 

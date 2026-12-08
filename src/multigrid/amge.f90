@@ -11,7 +11,8 @@ module amge
   use bc_list, only: bc_list_t
   use matrix, only : matrix_t
   use amge_topology, only : macro_topology_t, macro_mesh_t, macro_mesh_init_hex
-  use amge_coarsen, only : coarsen_level_3d, agglomerate_level
+  use amge_coarsen, only : coarsen_level_3d, agglomerate_level, &
+       amge_sheet_diagnostic, amge_sheet_diag
   use amge_level, only : amge_level_t, amge_vec_t, amge_level_transfer_t, &
        amge_apply
   use amge_utils, only : amge_axpy, &
@@ -183,6 +184,8 @@ contains
     call amge_fill_AM_from_ax(this%lvl(0), ax, coef, Xh, msh, blst)
     call this%lvl(0)%data_init(0, sm_itr)
     call check_spsd(this%lvl(0))
+    if (amge_sheet_diag) call amge_sheet_diagnostic(this%lvl(0), &
+         this%target_agg_size)
 
     ! Build the rest of the hierarchy
     do l = 1, this%nlvls-1

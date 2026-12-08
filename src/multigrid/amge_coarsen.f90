@@ -25,7 +25,7 @@ module amge_coarsen
   use mpi_f08, only : MPI_Barrier
   use amge_topology, only : macro_topology_t, macro_mesh_t, &
        macro_topology_build_next_level_owned, macro_mesh_elem_face_csr, &
-       macro_mesh_splice_ghost
+       macro_mesh_splice_ghost, macro_mesh_hex_loc_face
   use amge_level, only : amge_level_t
   use amge_ghost, only : amge_ghost_t, amge_ghost_exchange, amge_ghost_part_ext
   implicit none
@@ -87,6 +87,40 @@ module amge_coarsen
   !! against 3 faces" scenario.
   integer(i4), public :: amge_max_snap_neighbors = 3
 
+  !> Run amge_sheet_diagnostic once on level 0 during hierarchy setup (see
+  !! that subroutine's header): compares dual-sheet pairing against the
+  !! greedy agglomeration. Prints only; the hierarchy is built by
+  !! agglomerate_level either way.
+  logical, public :: amge_sheet_diag = .false.
+
+  !> Aggregate by dual-sheet pairing (agglomerate_sheet_pairing, the
+  !! unstructured generalization of 2x2x2 brick coarsening) instead of
+  !! agglomerate_face_growth, at every level with at least one hex element
+  !! (see agglomerate_level).
+  logical, public :: amge_use_sheet_pairing = .true.
+
+  !> Sheet-pairing aggregates with at most this many elements are released
+  !! and regrown by greedy growth among the released elements only (no
+  !! snapping, so the paired bricks are untouched). The default 1 releases
+  !! exactly the elements where pairing took effect in no direction.
+  integer(i4), public :: amge_sheet_fallback_max = 1
+
+  !> Attach each sheet left unpaired after matching to one adjacent pair
+  !! (at most one per pair), so its layer becomes part of 3-thick bricks
+  !! instead of staying 1 thick (see sd_absorb).
+  logical, public :: amge_sheet_absorb = .true.
+
+  !> Largest sheet-pairing aggregate kept as is; anything larger (a
+  !! pathological chain) is released to the greedy fallback. 27 = 3x3x3,
+  !! the largest brick absorption can produce.
+  integer(i4), public :: amge_sheet_max_agg = 27
+
+  !> After the greedy fallback, merge each remaining singleton into the
+  !! face-neighbour aggregate it shares the most faces with (fewest
+  !! elements on a tie), as long as that stays within amge_sheet_max_agg.
+  !! A singleton never coarsens at any later level otherwise.
+  logical, public :: amge_sheet_merge_singletons = .true.
+
   !> Running worst-case diagnostics accumulated across a level's
   !! macroelements by schur_extend, verifying eq.(48)-(53) of the AMGe
   !! theory note (see [[amge_theory_reference]]): symmetry of S_dM (52),
@@ -111,25 +145,51 @@ module amge_coarsen
      integer(i4), allocatable :: x(:)
   end type ivec_t
 
-  public :: coarsen_level_3d, agglomerate_level
+  !> Dual sheets of a level-0 hex mesh (see the "dual-sheet pairing"
+  !! section): sid/ori per incidence (p, e), per-sheet incidence count,
+  !! self-intersection/orientability flags, boundary hits per side
+  !! (bnd(1:2, s), 1 = +), neighbour sheets per sheet (CSR nb_ptr/nb_t with
+  !! per-side crossing counts nb_c(1:2, :)), and the candidate pairs.
+  type :: sheet_info_t
+     integer(i4) :: ns = 0
+     integer(i4), allocatable :: sid(:,:), ori(:,:), inc(:), bnd(:,:)
+     logical, allocatable :: selfx(:), nonori(:)
+     integer(i4), allocatable :: nb_ptr(:), nb_t(:), nb_c(:,:)
+     integer(i4) :: n_degen = 0, n_selfx_hex = 0, n_conflict = 0
+     integer(i4) :: n_badsid = 0
+     integer(i4) :: ncand = 0
+     integer(i4), allocatable :: cand_s(:), cand_t(:), cand_side(:)
+     real(rp), allocatable :: cand_score(:)
+  end type sheet_info_t
+
+  public :: coarsen_level_3d, agglomerate_level, amge_sheet_diagnostic
 
 contains
 
-  !> Compact-growth agglomeration on the element dual graph (adjacency =
-  !! shared facet). At level 0, growth is driven by
-  !! agglomerate_face_growth (face-matching frontier growth -- see its
-  !! header); everywhere else (no fixed face template to walk) it
-  !! degrades to the same connectivity-score frontier method, seeded one
-  !! element at a time in lexicographic order.
+  !> Agglomeration on the element dual graph (adjacency = shared facet).
+  !! With amge_use_sheet_pairing (default) this is dual-sheet pairing
+  !! (agglomerate_sheet_pairing) at every level that has at least one hex
+  !! element -- all of level 0, and at coarser levels the macroelements
+  !! macro_mesh_hex_loc_face recognizes as topological hexes. Otherwise it
+  !! is face-matching frontier growth (agglomerate_face_growth -- see its
+  !! header), which without level 0's face template is the plain
+  !! connectivity-score frontier method, seeded one element at a time in
+  !! lexicographic order.
   !! (Integration note: tree_amg's greedy aggregation plays this role.)
-  subroutine agglomerate_level(lvl, target_size, part, n_macro)
+  subroutine agglomerate_level(lvl, target_size, part, n_macro, greedy_only)
     type(amge_level_t), intent(in) :: lvl
     integer(i4), intent(in) :: target_size
     integer(i4), allocatable, intent(inout) :: part(:)
     integer(i4), intent(out) :: n_macro
+    !> Skip sheet pairing even at level 0 (used by amge_sheet_diagnostic
+    !! for its greedy baseline).
+    logical, intent(in), optional :: greedy_only
     integer(i4), allocatable :: adj_ptr(:), adj_idx(:), fill(:)
     integer(i4) :: ne, f, e, a, b
     integer(i4), allocatable :: sizes(:)   !< debug: final size of each cluster
+    integer(i4), allocatable :: lf(:,:)   !< hex template for sheet pairing
+    integer(i4) :: nhex
+    logical :: sheets
 
     ne = lvl%mmsh%n_elem
     if (allocated(part)) deallocate(part)
@@ -166,8 +226,29 @@ contains
     n_macro = 0
     allocate(sizes(ne))   ! upper bound on n_macro; only sizes(1:n_macro) used
 
-    call agglomerate_face_growth(lvl, adj_ptr, adj_idx, target_size, part, &
-         n_macro, sizes)
+    ! Sheet pairing needs a hex template: level 0's own elm_loc_face, or,
+    ! at coarser levels, one derived for whichever macroelements are
+    ! topological hexes (the rest join no sheet and go to the greedy
+    ! fallback). No hex at all -> plain greedy growth.
+    sheets = amge_use_sheet_pairing
+    if (present(greedy_only)) sheets = sheets .and. .not. greedy_only
+    nhex = 0
+    if (sheets) then
+       if (allocated(lvl%mmsh%elm_loc_face)) then
+          lf = lvl%mmsh%elm_loc_face
+          nhex = ne
+       else
+          call macro_mesh_hex_loc_face(lvl%mmsh, lf, nhex)
+       end if
+       sheets = (nhex .gt. 0)
+    end if
+    if (sheets) then
+       call agglomerate_sheet_pairing(lvl, lf, nhex, adj_ptr, adj_idx, &
+            target_size, part, n_macro, sizes)
+    else
+       call agglomerate_face_growth(lvl, adj_ptr, adj_idx, target_size, part, &
+            n_macro, sizes)
+    end if
 
     if (AMGE_DEBUG_CHECKS) call report_size_stats('agglomeration: elements/macroelement', &
          sizes(1:n_macro))
@@ -342,7 +423,7 @@ contains
   !! bounded by target_size or even amge_overgrow_factor * target_size.
   subroutine greedy_grow_from_seedset(lvl, adj_ptr, adj_idx, target_size, &
        part, new_id, seed_set, n_seed, stamp, epoch, queue, patch, far, &
-       worklist, cnt)
+       worklist, cnt, allow_snap)
     type(amge_level_t), intent(in) :: lvl
     integer(i4), intent(in) :: adj_ptr(:), adj_idx(:)
     integer(i4), intent(in) :: target_size
@@ -352,6 +433,9 @@ contains
     integer(i4), intent(inout) :: stamp(:), epoch, queue(:), patch(:), far(:)
     integer(i4), intent(inout) :: worklist(:)
     integer(i4), intent(out) :: cnt
+    !> .false. disables the face-matching snap-in, so growth only ever
+    !! claims unassigned elements (default .true. where elm_loc_face exists)
+    logical, intent(in), optional :: allow_snap
     integer(i4), allocatable :: frontier(:)
     logical, allocatable :: infr(:)
     logical, allocatable :: snapped(:)
@@ -361,6 +445,7 @@ contains
 
     ne = lvl%mmsh%n_elem
     use_faces = allocated(lvl%mmsh%elm_loc_face)
+    if (present(allow_snap)) use_faces = use_faces .and. allow_snap
     hard_max = max(target_size, &
          nint(real(target_size, rp) * amge_overgrow_factor))
     allocate(frontier(ne), infr(ne))
@@ -1637,6 +1722,959 @@ contains
     if (info .ne. 0) call neko_error('macro_coarsen: dsyev failed (min_eigenvalue)')
     lam_min = minval(w)
   end function min_eigenvalue
+
+  ! ================== dual-sheet pairing ==================
+  !
+  ! A dual sheet is a layer of hexes one element thick: an equivalence
+  ! class of fine edges under "parallel within a hex" (the 4 edges of a hex
+  ! that join its two faces of slot pair p = {2p-1, 2p}). Each hex has 3
+  ! sheet incidences (e,p); a sheet passing through the same hex twice is
+  ! self-intersecting. Each sheet is oriented by propagating "which of
+  ! slots 2p-1/2p is the + side" across its in-sheet faces; a conflict
+  ! means it is non-orientable. Crossing a hex's + or - face leads into the
+  ! next sheet along that chord. Pairing adjacent sheets and uniting hexes
+  ! across the faces between paired sheets gives 2x2x2 bricks on a
+  ! structured block, and conforming hex aggregates (8 coarse dofs each)
+  ! wherever the pairing is clean. Needs a hex template lf(1:6, e): level
+  ! 0's elm_loc_face, or macro_mesh_hex_loc_face at coarser levels, where
+  ! non-hex elements (all-zero rows) simply belong to no sheet.
+
+  !> Aggregation by dual-sheet pairing: build the sheets (sd_build),
+  !! greedily match adjacent sheets by coverage, accepting partial pairs
+  !! (sd_pair), attach leftover unpaired sheets to an adjacent pair
+  !! (sd_absorb, if amge_sheet_absorb), and unite hexes across faces
+  !! joining matched/attached sheets (sd_union_pairs). Aggregates of at
+  !! most amge_sheet_fallback_max elements (pairing took effect in no
+  !! direction, including every non-hex element), or of more than
+  !! amge_sheet_max_agg (a pathological chain, never seen so far), are
+  !! released and regrown with greedy_grow_from_seedset among the released
+  !! elements only, snapping disabled, so the paired bricks are never
+  !! touched. Singletons left after that are merged into a neighbour
+  !! (amge_sheet_merge_singletons). target_size only steers the greedy
+  !! fallback: a clean pair in all three directions is 8 elements
+  !! regardless.
+  subroutine agglomerate_sheet_pairing(lvl, lf, nhex, adj_ptr, adj_idx, &
+       target_size, part, n_macro, sizes)
+    type(amge_level_t), intent(in) :: lvl
+    !> hex template (see the section header); nhex = its non-zero rows
+    integer(i4), intent(in) :: lf(:,:), nhex
+    integer(i4), intent(in) :: adj_ptr(:), adj_idx(:)
+    integer(i4), intent(in) :: target_size
+    integer(i4), intent(inout) :: part(:)
+    integer(i4), intent(inout) :: n_macro
+    integer(i4), intent(inout) :: sizes(:)
+    type(sheet_info_t) :: si
+    integer(i4), allocatable :: partner(:), pside(:), msz(:), newid(:)
+    integer(i4), allocatable :: host(:), hside(:)
+    integer(i4), allocatable :: stamp(:), queue(:), patch(:), far(:)
+    integer(i4), allocatable :: worklist(:), seed(:)
+    logical, allocatable :: lead(:)
+    integer(i4) :: npd(0:3)
+    integer(i4) :: ne, nm, e, m, nrel, nfb, npairs, nfull, nabs, nmrg
+    integer(i4) :: epoch, cnt
+
+    ne = lvl%mmsh%n_elem
+    call sd_build(lvl%mmsh, lf, si)
+    call sd_pair(si, 0.0_rp, partner, pside, lead, npairs, nfull)
+    nabs = 0
+    if (amge_sheet_absorb) then
+       call sd_absorb(si, partner, host, hside, nabs)
+       call sd_union_pairs(lvl%mmsh, lf, si, partner, pside, lead, part, nm, &
+            npd, host, hside)
+    else
+       call sd_union_pairs(lvl%mmsh, lf, si, partner, pside, lead, part, nm, &
+            npd)
+    end if
+
+    ! keep well-formed aggregates, release singletons/oversized ones
+    allocate(msz(max(nm, 1)), newid(max(nm, 1)))
+    msz = 0
+    newid = 0
+    do e = 1, ne
+       msz(part(e)) = msz(part(e)) + 1
+    end do
+    n_macro = 0
+    do m = 1, nm
+       if (msz(m) .gt. amge_sheet_fallback_max .and. &
+            msz(m) .le. amge_sheet_max_agg) then
+          n_macro = n_macro + 1
+          newid(m) = n_macro
+          sizes(n_macro) = msz(m)
+       end if
+    end do
+    nrel = 0
+    do e = 1, ne
+       part(e) = newid(part(e))
+       if (part(e) .eq. 0) nrel = nrel + 1
+    end do
+
+    ! greedy growth among the released elements only
+    nfb = 0
+    if (nrel .gt. 0) then
+       allocate(stamp(ne), queue(ne), patch(8), far(8), worklist(ne), seed(1))
+       stamp = 0
+       epoch = 0
+       do e = 1, ne
+          if (part(e) .ne. 0) cycle
+          n_macro = n_macro + 1
+          nfb = nfb + 1
+          seed(1) = e
+          call greedy_grow_from_seedset(lvl, adj_ptr, adj_idx, target_size, &
+               part, n_macro, seed, 1, stamp, epoch, queue, patch, far, &
+               worklist, cnt, allow_snap = .false.)
+          sizes(n_macro) = cnt
+       end do
+    end if
+
+    nmrg = 0
+    if (amge_sheet_merge_singletons) call sd_merge_singletons(adj_ptr, &
+         adj_idx, part, n_macro, sizes, nmrg)
+
+    if (AMGE_DEBUG_CHECKS) then
+       write(*, '("   [check] rank ", I0, ": sheet pairing: hex elements ", &
+            & I0, "/", I0, ", ", I0, " sheets, ", &
+            & I0, " pairs (", I0, " full coverage), ", I0, &
+            & " absorbed; elements with 3/2/1/0 ", &
+            & "paired directions: ", I0, "/", I0, "/", I0, "/", I0, &
+            & "; greedy fallback: ", I0, " elements -> ", I0, &
+            & " macroelements; singletons merged: ", I0)') pe_rank, nhex, &
+            ne, si%ns, npairs, nfull, nabs, npd(3), npd(2), npd(1), npd(0), &
+            nrel, nfb, nmrg
+    end if
+  end subroutine agglomerate_sheet_pairing
+
+  !> Build the dual sheets of a level-0 hex mesh: sheet id and orientation
+  !! per incidence (e,p), per-sheet incidence counts, boundary hits and
+  !! neighbour sheets per side, and the candidate pairs (each unordered
+  !! pair of adjacent, non-self-intersecting sheets once, s < t) with
+  !! coverage score min(c_st/|s|, c_ts/|t|), where c_st counts s's
+  !! incidences whose better-covered side leads into t.
+  subroutine sd_build(mmsh, lf, si)
+    type(macro_mesh_t), intent(in) :: mmsh
+    integer(i4), intent(in) :: lf(:,:)
+    type(sheet_info_t), intent(inout) :: si
+    integer(i4), allocatable :: uf(:), root2s(:), queue(:), xptr(:), xfill(:)
+    integer(i4), allocatable :: xs_side(:), xs_t(:), cpl(:), cmi(:), touched(:)
+    integer(i4) :: ne, ns, e, p, k, j, f, e2, kk, h, g, i, side, slot, plus
+    integer(i4) :: pe(4), node, qh, qt, e1, p1, pp, o2, s, t, nt, nnb, nx
+    integer(i4) :: c, c2
+    logical :: hit
+
+    ne = mmsh%n_elem
+
+    ! ---- sheets = classes of parallel fine edges ----
+    allocate(uf(max(mmsh%n_edge, 1)))
+    do g = 1, mmsh%n_edge
+       uf(g) = g
+    end do
+    si%n_degen = 0
+    do e = 1, ne
+       if (lf(1, e) .eq. 0) cycle   ! not a hex: in no sheet
+       do p = 1, 3
+          call sd_dir_edges(mmsh, lf, e, p, pe)
+          if (any(pe .eq. 0)) then
+             si%n_degen = si%n_degen + 1
+             cycle
+          end if
+          do k = 2, 4
+             call sd_union(uf, pe(1), pe(k))
+          end do
+       end do
+    end do
+
+    allocate(root2s(max(mmsh%n_edge, 1)))
+    if (allocated(si%sid)) deallocate(si%sid)
+    allocate(si%sid(3, max(ne, 1)))
+    root2s = 0
+    si%sid = 0
+    ns = 0
+    do e = 1, ne
+       if (lf(1, e) .eq. 0) cycle
+       do p = 1, 3
+          call sd_dir_edges(mmsh, lf, e, p, pe)
+          if (any(pe .eq. 0)) cycle
+          g = sd_find(uf, pe(1))
+          if (root2s(g) .eq. 0) then
+             ns = ns + 1
+             root2s(g) = ns
+          end if
+          si%sid(p, e) = root2s(g)
+       end do
+    end do
+    si%ns = ns
+
+    if (allocated(si%inc)) deallocate(si%inc)
+    if (allocated(si%selfx)) deallocate(si%selfx)
+    if (allocated(si%nonori)) deallocate(si%nonori)
+    allocate(si%inc(max(ns, 1)), si%selfx(max(ns, 1)), si%nonori(max(ns, 1)))
+    si%inc = 0
+    si%selfx = .false.
+    si%nonori = .false.
+    si%n_selfx_hex = 0
+    do e = 1, ne
+       hit = .false.
+       do p = 1, 3
+          s = si%sid(p, e)
+          if (s .ne. 0) si%inc(s) = si%inc(s) + 1
+          do k = p + 1, 3
+             if (s .ne. 0 .and. s .eq. si%sid(k, e)) then
+                si%selfx(s) = .true.
+                hit = .true.
+             end if
+          end do
+       end do
+       if (hit) si%n_selfx_hex = si%n_selfx_hex + 1
+    end do
+
+    ! ---- orient each sheet (BFS over its incidences) ----
+    ! Crossing in-sheet face f from e1 to e2: the + face of e1 shares one
+    ! edge g with f; the other face of e2 containing g continues that +
+    ! face, so its slot gives e2's chord direction and + side.
+    if (allocated(si%ori)) deallocate(si%ori)
+    allocate(si%ori(3, max(ne, 1)), queue(max(3 * ne, 1)))
+    si%ori = 0
+    si%n_conflict = 0
+    si%n_badsid = 0
+    do e = 1, ne
+       do p = 1, 3
+          if (si%sid(p, e) .eq. 0 .or. si%ori(p, e) .ne. 0) cycle
+          si%ori(p, e) = 1
+          qh = 1
+          qt = 1
+          queue(1) = 3 * (e - 1) + p
+          do while (qh .le. qt)
+             node = queue(qh)
+             qh = qh + 1
+             e1 = (node - 1) / 3 + 1
+             p1 = node - 3 * (e1 - 1)
+             plus = sd_side_slot(si%ori(p1, e1), p1, 1)
+             do k = 1, 6
+                if ((k + 1) / 2 .eq. p1) cycle
+                f = lf(k, e1)
+                if (mmsh%face_nel(f) .ne. 2) cycle
+                e2 = sd_other(mmsh, f, e1)
+                if (e2 .eq. e1) cycle
+                kk = sd_slot_of(lf, e2, f)
+                if (kk .eq. 0) cycle
+                g = sd_common_edge(mmsh, lf(plus, e1), f)
+                if (g .eq. 0) cycle
+                h = 0
+                do j = 1, 6
+                   if (j .eq. kk) cycle
+                   if (sd_face_has_edge(mmsh, lf(j, e2), g)) then
+                      h = j
+                      exit
+                   end if
+                end do
+                if (h .eq. 0) cycle
+                pp = (h + 1) / 2
+                if (si%sid(pp, e2) .ne. si%sid(p1, e1)) then
+                   si%n_badsid = si%n_badsid + 1
+                   cycle
+                end if
+                o2 = merge(1, -1, mod(h, 2) .eq. 0)
+                if (si%ori(pp, e2) .eq. 0) then
+                   si%ori(pp, e2) = o2
+                   qt = qt + 1
+                   queue(qt) = 3 * (e2 - 1) + pp
+                else if (si%ori(pp, e2) .ne. o2) then
+                   si%nonori(si%sid(p1, e1)) = .true.
+                   si%n_conflict = si%n_conflict + 1
+                end if
+             end do
+          end do
+       end do
+    end do
+
+    ! ---- chord crossings: which sheet lies beyond each side ----
+    if (allocated(si%bnd)) deallocate(si%bnd)
+    allocate(si%bnd(2, max(ns, 1)), xptr(max(ns, 1) + 1), xfill(max(ns, 1)))
+    si%bnd = 0
+    xptr = 0
+    xfill = 0
+    do e = 1, ne
+       do p = 1, 3
+          s = si%sid(p, e)
+          if (s .eq. 0) cycle
+          do side = 1, 2
+             slot = sd_side_slot(si%ori(p, e), p, side)
+             f = lf(slot, e)
+             if (mmsh%face_nel(f) .ne. 2) then
+                si%bnd(side, s) = si%bnd(side, s) + 1
+             else
+                xptr(s + 1) = xptr(s + 1) + 1
+             end if
+          end do
+       end do
+    end do
+    do s = 1, ns
+       xptr(s + 1) = xptr(s + 1) + xptr(s)
+    end do
+    nx = xptr(ns + 1)
+    allocate(xs_side(max(nx, 1)), xs_t(max(nx, 1)))
+    do e = 1, ne
+       do p = 1, 3
+          s = si%sid(p, e)
+          if (s .eq. 0) cycle
+          do side = 1, 2
+             slot = sd_side_slot(si%ori(p, e), p, side)
+             f = lf(slot, e)
+             if (mmsh%face_nel(f) .ne. 2) cycle
+             e2 = sd_other(mmsh, f, e)
+             kk = sd_slot_of(lf, e2, f)
+             t = 0
+             if (kk .ne. 0) t = si%sid((kk + 1) / 2, e2)
+             xfill(s) = xfill(s) + 1
+             xs_side(xptr(s) + xfill(s)) = side
+             xs_t(xptr(s) + xfill(s)) = t
+          end do
+       end do
+    end do
+
+    ! per-sheet neighbour list with per-side crossing counts
+    if (allocated(si%nb_ptr)) deallocate(si%nb_ptr)
+    if (allocated(si%nb_t)) deallocate(si%nb_t)
+    if (allocated(si%nb_c)) deallocate(si%nb_c)
+    allocate(cpl(max(ns, 1)), cmi(max(ns, 1)), touched(max(ns, 1)))
+    allocate(si%nb_ptr(max(ns, 1) + 1), si%nb_t(max(nx, 1)), &
+         si%nb_c(2, max(nx, 1)))
+    cpl = 0
+    cmi = 0
+    nnb = 0
+    si%nb_ptr(1) = 0
+    do s = 1, ns
+       nt = 0
+       do i = xptr(s) + 1, xptr(s + 1)
+          t = xs_t(i)
+          if (t .eq. 0) cycle
+          if (cpl(t) .eq. 0 .and. cmi(t) .eq. 0) then
+             nt = nt + 1
+             touched(nt) = t
+          end if
+          if (xs_side(i) .eq. 1) then
+             cpl(t) = cpl(t) + 1
+          else
+             cmi(t) = cmi(t) + 1
+          end if
+       end do
+       do i = 1, nt
+          t = touched(i)
+          nnb = nnb + 1
+          si%nb_t(nnb) = t
+          si%nb_c(1, nnb) = cpl(t)
+          si%nb_c(2, nnb) = cmi(t)
+          cpl(t) = 0
+          cmi(t) = 0
+       end do
+       si%nb_ptr(s + 1) = nnb
+    end do
+
+    ! ---- candidate pairs ----
+    if (allocated(si%cand_s)) deallocate(si%cand_s)
+    if (allocated(si%cand_t)) deallocate(si%cand_t)
+    if (allocated(si%cand_side)) deallocate(si%cand_side)
+    if (allocated(si%cand_score)) deallocate(si%cand_score)
+    allocate(si%cand_s(max(nnb, 1)), si%cand_t(max(nnb, 1)), &
+         si%cand_side(max(nnb, 1)), si%cand_score(max(nnb, 1)))
+    si%ncand = 0
+    do s = 1, ns
+       if (si%selfx(s)) cycle
+       do i = si%nb_ptr(s) + 1, si%nb_ptr(s + 1)
+          t = si%nb_t(i)
+          if (t .le. s) cycle
+          if (si%selfx(t)) cycle
+          c = max(si%nb_c(1, i), si%nb_c(2, i))
+          c2 = 0
+          do j = si%nb_ptr(t) + 1, si%nb_ptr(t + 1)
+             if (si%nb_t(j) .eq. s) c2 = max(si%nb_c(1, j), si%nb_c(2, j))
+          end do
+          si%ncand = si%ncand + 1
+          si%cand_s(si%ncand) = s
+          si%cand_t(si%ncand) = t
+          si%cand_side(si%ncand) = merge(1, 2, si%nb_c(1, i) .ge. si%nb_c(2, i))
+          si%cand_score(si%ncand) = min(real(c, rp) / real(si%inc(s), rp), &
+               real(c2, rp) / real(si%inc(t), rp))
+       end do
+    end do
+  end subroutine sd_build
+
+  !> Greedy matching of candidate sheet pairs in descending coverage order,
+  !! keeping those with score >= thr (and > 0). partner(s) is s's matched
+  !! sheet (0 = unpaired); the lower-numbered sheet of each pair is the
+  !! lead, and pside(lead) its side (1 = +, 2 = -) facing the partner.
+  subroutine sd_pair(si, thr, partner, pside, lead, npairs, nfull)
+    type(sheet_info_t), intent(in) :: si
+    real(rp), intent(in) :: thr
+    integer(i4), allocatable, intent(inout) :: partner(:), pside(:)
+    logical, allocatable, intent(inout) :: lead(:)
+    integer(i4), intent(out) :: npairs, nfull
+    integer(i4), parameter :: NBK = 1000
+    integer(i4), allocatable :: cntb(:), start(:), order(:)
+    integer(i4) :: i, k, b, s, t
+
+    ! bucket sort by descending score (bucket 0 = score 1)
+    allocate(cntb(0:NBK), start(0:NBK), order(max(si%ncand, 1)))
+    cntb = 0
+    do i = 1, si%ncand
+       b = sd_bucket(si%cand_score(i), NBK)
+       cntb(b) = cntb(b) + 1
+    end do
+    start(0) = 0
+    do b = 1, NBK
+       start(b) = start(b - 1) + cntb(b - 1)
+    end do
+    do i = 1, si%ncand
+       b = sd_bucket(si%cand_score(i), NBK)
+       start(b) = start(b) + 1
+       order(start(b)) = i
+    end do
+
+    if (allocated(partner)) deallocate(partner)
+    if (allocated(pside)) deallocate(pside)
+    if (allocated(lead)) deallocate(lead)
+    allocate(partner(max(si%ns, 1)), pside(max(si%ns, 1)), lead(max(si%ns, 1)))
+    partner = 0
+    pside = 0
+    lead = .false.
+    npairs = 0
+    nfull = 0
+    do k = 1, si%ncand
+       i = order(k)
+       if (si%cand_score(i) .le. 0.0_rp .or. si%cand_score(i) .lt. thr) cycle
+       s = si%cand_s(i)
+       t = si%cand_t(i)
+       if (partner(s) .ne. 0 .or. partner(t) .ne. 0) cycle
+       partner(s) = t
+       partner(t) = s
+       lead(s) = .true.
+       pside(s) = si%cand_side(i)
+       npairs = npairs + 1
+       if (si%cand_score(i) .ge. 1.0_rp - 1e-9_rp) nfull = nfull + 1
+    end do
+  end subroutine sd_pair
+
+  !> Attach each sheet left unpaired by sd_pair to one adjacent matched
+  !! sheet (its host), so that the unpaired layer joins that pair's bricks
+  !! (3 thick in that direction) instead of staying 1 thick. Each pair
+  !! takes at most one attached sheet, which bounds bricks at 3x3x3.
+  !! Two passes: first only hosts covering every incidence of the unpaired
+  !! sheet, then the best-covering host. Self-intersecting sheets are never
+  !! attached. hside(u) is u's side (1 = +, 2 = -) facing host(u).
+  subroutine sd_absorb(si, partner, host, hside, nabs)
+    type(sheet_info_t), intent(in) :: si
+    integer(i4), intent(in) :: partner(:)
+    integer(i4), allocatable, intent(inout) :: host(:), hside(:)
+    integer(i4), intent(out) :: nabs
+    logical, allocatable :: taken(:)
+    integer(i4) :: pass, u, i, t, c, best, bside
+    real(rp) :: sc, bsc
+
+    if (allocated(host)) deallocate(host)
+    if (allocated(hside)) deallocate(hside)
+    allocate(host(max(si%ns, 1)), hside(max(si%ns, 1)), taken(max(si%ns, 1)))
+    host = 0
+    hside = 0
+    taken = .false.
+    nabs = 0
+    do pass = 1, 2
+       do u = 1, si%ns
+          if (partner(u) .ne. 0 .or. host(u) .ne. 0) cycle
+          if (si%selfx(u) .or. si%inc(u) .eq. 0) cycle
+          best = 0
+          bside = 0
+          bsc = 0.0_rp
+          do i = si%nb_ptr(u) + 1, si%nb_ptr(u + 1)
+             t = si%nb_t(i)
+             if (t .eq. u) cycle
+             if (partner(t) .eq. 0) cycle
+             if (taken(t) .or. taken(partner(t))) cycle
+             c = max(si%nb_c(1, i), si%nb_c(2, i))
+             sc = real(c, rp) / real(si%inc(u), rp)
+             if (pass .eq. 1 .and. sc .lt. 1.0_rp - 1e-9_rp) cycle
+             if (sc .gt. bsc) then
+                bsc = sc
+                best = t
+                bside = merge(1, 2, si%nb_c(1, i) .ge. si%nb_c(2, i))
+             end if
+          end do
+          if (best .eq. 0) cycle
+          host(u) = best
+          hside(u) = bside
+          taken(best) = .true.
+          taken(partner(best)) = .true.
+          nabs = nabs + 1
+       end do
+    end do
+  end subroutine sd_absorb
+
+  !> Merge every singleton macroelement into the face-neighbour aggregate
+  !! it shares the most faces with (fewest elements on a tie), skipping it
+  !! if that would exceed amge_sheet_max_agg, then renumber part/sizes
+  !! compactly. nmrg counts the singletons merged.
+  subroutine sd_merge_singletons(adj_ptr, adj_idx, part, n_macro, sizes, nmrg)
+    integer(i4), intent(in) :: adj_ptr(:), adj_idx(:)
+    integer(i4), intent(inout) :: part(:)
+    integer(i4), intent(inout) :: n_macro
+    integer(i4), intent(inout) :: sizes(:)
+    integer(i4), intent(out) :: nmrg
+    integer(i4), allocatable :: newid(:), cand(:), ccnt(:)
+    integer(i4) :: ne, e, q, m, k, nc, best, old
+
+    ne = size(part)
+    nmrg = 0
+    allocate(cand(max(adj_ptr(ne + 1), 1)), ccnt(max(adj_ptr(ne + 1), 1)))
+    do e = 1, ne
+       if (sizes(part(e)) .ne. 1) cycle
+       ! neighbour aggregates and how many faces e shares with each
+       nc = 0
+       do q = adj_ptr(e) + 1, adj_ptr(e + 1)
+          m = part(adj_idx(q))
+          if (m .eq. part(e)) cycle
+          do k = 1, nc
+             if (cand(k) .eq. m) exit
+          end do
+          if (k .gt. nc) then
+             nc = nc + 1
+             cand(nc) = m
+             ccnt(nc) = 0
+          end if
+          ccnt(k) = ccnt(k) + 1
+       end do
+       best = 0
+       do k = 1, nc
+          if (sizes(cand(k)) + 1 .gt. amge_sheet_max_agg) cycle
+          if (best .eq. 0) then
+             best = k
+          else if (ccnt(k) .gt. ccnt(best) .or. (ccnt(k) .eq. ccnt(best) &
+               .and. sizes(cand(k)) .lt. sizes(cand(best)))) then
+             best = k
+          end if
+       end do
+       if (best .eq. 0) cycle
+       old = part(e)
+       part(e) = cand(best)
+       sizes(cand(best)) = sizes(cand(best)) + 1
+       sizes(old) = 0
+       nmrg = nmrg + 1
+    end do
+    if (nmrg .eq. 0) return
+
+    allocate(newid(max(n_macro, 1)))
+    newid = 0
+    k = 0
+    do m = 1, n_macro
+       if (sizes(m) .eq. 0) cycle
+       k = k + 1
+       newid(m) = k
+       sizes(k) = sizes(m)
+    end do
+    n_macro = k
+    do e = 1, ne
+       part(e) = newid(part(e))
+    end do
+  end subroutine sd_merge_singletons
+
+  !> Unite hexes across faces joining matched sheets -- only from the lead
+  !! sheet's chosen side, so a sheet bounded by its partner on both sides
+  !! cannot chain around -- and, if host/hside are given (sd_absorb),
+  !! across the faces joining each attached sheet to its host, from the
+  !! attached sheet's chosen side. Number the components 1..nm into part.
+  !! npd(k) counts the elements with k of their 3 directions paired or
+  !! attached.
+  subroutine sd_union_pairs(mmsh, lf, si, partner, pside, lead, part, nm, &
+       npd, host, hside)
+    type(macro_mesh_t), intent(in) :: mmsh
+    integer(i4), intent(in) :: lf(:,:)
+    type(sheet_info_t), intent(in) :: si
+    integer(i4), intent(in) :: partner(:), pside(:)
+    logical, intent(in) :: lead(:)
+    integer(i4), intent(inout) :: part(:)
+    integer(i4), intent(out) :: nm
+    integer(i4), intent(out) :: npd(0:3)
+    integer(i4), intent(in), optional :: host(:), hside(:)
+    integer(i4), allocatable :: uf(:), root2m(:)
+    logical :: absorb
+    integer(i4) :: ne, e, p, s, np, slot, f, e2, kk, r
+
+    ne = mmsh%n_elem
+    allocate(uf(max(ne, 1)), root2m(max(ne, 1)))
+    do e = 1, ne
+       uf(e) = e
+    end do
+    absorb = present(host) .and. present(hside)
+    npd = 0
+    do e = 1, ne
+       np = 0
+       do p = 1, 3
+          s = si%sid(p, e)
+          if (s .eq. 0) cycle
+          if (partner(s) .eq. 0) then
+             if (.not. absorb) cycle
+             if (host(s) .eq. 0) cycle
+             ! attached sheet: unite with its host across hside
+             np = np + 1
+             slot = sd_side_slot(si%ori(p, e), p, hside(s))
+             f = lf(slot, e)
+             if (mmsh%face_nel(f) .ne. 2) cycle
+             e2 = sd_other(mmsh, f, e)
+             kk = sd_slot_of(lf, e2, f)
+             if (kk .eq. 0) cycle
+             if (si%sid((kk + 1) / 2, e2) .eq. host(s)) call sd_union(uf, e, e2)
+             cycle
+          end if
+          np = np + 1
+          if (.not. lead(s)) cycle
+          slot = sd_side_slot(si%ori(p, e), p, pside(s))
+          f = lf(slot, e)
+          if (mmsh%face_nel(f) .ne. 2) cycle
+          e2 = sd_other(mmsh, f, e)
+          kk = sd_slot_of(lf, e2, f)
+          if (kk .eq. 0) cycle
+          if (si%sid((kk + 1) / 2, e2) .eq. partner(s)) call sd_union(uf, e, e2)
+       end do
+       npd(np) = npd(np) + 1
+    end do
+
+    root2m = 0
+    nm = 0
+    do e = 1, ne
+       r = sd_find(uf, e)
+       if (root2m(r) .eq. 0) then
+          nm = nm + 1
+          root2m(r) = nm
+       end if
+       part(e) = root2m(r)
+    end do
+  end subroutine sd_union_pairs
+
+  ! ================== dual-sheet diagnostic ==================
+
+  !> Level-0 dual-sheet diagnostic (enable with amge_sheet_diag): sheet
+  !! quality statistics, then the coarse topology of three partitions --
+  !! sheet pairing with full-coverage pairs only, with any pair (before the
+  !! greedy fallback), and the greedy agglomerate_face_growth -- plus, when
+  !! amge_use_sheet_pairing is on, the partition actually used
+  !! (agglomerate_sheet_pairing, i.e. any pairs + fallback). Coarse dofs
+  !! are counted exactly as coarsen_level_3d counts them (macrovertices on
+  !! each macroelement). Prints only; changes nothing.
+  !!
+  !! A side of a sheet is "clean" if every incidence's crossing on that
+  !! side leads into the same single sheet (or all to the boundary).
+  !! Everything is rank-local (no ghost layer): rank-boundary faces count
+  !! as boundary and every partition's topology is extracted the same way,
+  !! so the comparison is like-for-like, though rank-boundary macrovertex
+  !! counts can differ slightly from the ghosted path coarsen_level_3d
+  !! takes on multi-rank runs.
+  subroutine amge_sheet_diagnostic(lvl, target_size)
+    type(amge_level_t), intent(in) :: lvl
+    integer(i4), intent(in) :: target_size
+    type(sheet_info_t) :: si
+    integer(i4), allocatable :: nbn(:), part(:)
+    logical, allocatable :: selfadj(:)
+    integer(i4) :: ne, ns, s, i, side, nm
+    integer(i4) :: n_clean_side, n_both_clean, inc_both_clean, inc_tot
+    logical :: clean, both
+    integer :: ierr
+
+    if (.not. allocated(lvl%mmsh%elm_loc_face)) return
+    ne = lvl%mmsh%n_elem
+    call sd_build(lvl%mmsh, lvl%mmsh%elm_loc_face, si)
+    ns = si%ns
+
+    allocate(nbn(max(ns, 1)), selfadj(max(ns, 1)))
+    selfadj = .false.
+    n_clean_side = 0
+    n_both_clean = 0
+    inc_both_clean = 0
+    inc_tot = sum(si%inc(1:ns))
+    do s = 1, ns
+       nbn(s) = si%nb_ptr(s + 1) - si%nb_ptr(s)
+       both = .true.
+       do side = 1, 2
+          clean = (si%bnd(side, s) .eq. si%inc(s))
+          do i = si%nb_ptr(s) + 1, si%nb_ptr(s + 1)
+             if (si%nb_c(side, i) .eq. si%inc(s)) clean = .true.
+             if (si%nb_t(i) .eq. s) selfadj(s) = .true.
+          end do
+          if (clean) then
+             n_clean_side = n_clean_side + 1
+          else
+             both = .false.
+          end if
+       end do
+       if (both) then
+          n_both_clean = n_both_clean + 1
+          inc_both_clean = inc_both_clean + si%inc(s)
+       end if
+    end do
+
+    write(*, '("   [check] rank ", I0, ": sheet-diag: ", I0, " elements, ", I0, &
+         & " sheets; self-intersecting ", I0, " (through ", I0, &
+         & " hexes); non-orientable ", I0, "; degenerate (e,p) ", I0, &
+         & "; sheet-id mismatches ", I0)') pe_rank, ne, ns, &
+         count(si%selfx(1:ns)), si%n_selfx_hex, count(si%nonori(1:ns)), &
+         si%n_degen, si%n_badsid
+    call sd_stats('sheet-diag: hexes per sheet', si%inc(1:ns))
+    call sd_stats('sheet-diag: neighbour sheets per sheet', nbn(1:ns))
+    write(*, '("   [check] rank ", I0, ": sheet-diag: clean sides ", I0, "/", &
+         & I0, "; sheets clean on both sides ", I0, "/", I0, " (", F5.1, &
+         & "% of incidences); self-adjacent sheets ", I0)') pe_rank, &
+         n_clean_side, 2 * ns, n_both_clean, ns, &
+         100.0_rp * real(inc_both_clean, rp) / real(max(inc_tot, 1), rp), &
+         count(selfadj(1:ns))
+
+    call sd_diag_pairing(lvl, si, 1.0_rp - 1e-9_rp, 'full pairs')
+    call sd_diag_pairing(lvl, si, 0.0_rp, 'any pairs')
+
+    call agglomerate_level(lvl, target_size, part, nm, greedy_only = .true.)
+    call sd_diag_partition(lvl, 'greedy', part, nm)
+    if (amge_use_sheet_pairing) then
+       call agglomerate_level(lvl, target_size, part, nm)
+       call sd_diag_partition(lvl, 'sheets+fallback', part, nm)
+    end if
+
+    call MPI_Barrier(NEKO_COMM, ierr)
+  end subroutine amge_sheet_diagnostic
+
+  !> Diagnostic: sheet pairing at score threshold thr, no fallback.
+  subroutine sd_diag_pairing(lvl, si, thr, label)
+    type(amge_level_t), intent(in) :: lvl
+    type(sheet_info_t), intent(in) :: si
+    real(rp), intent(in) :: thr
+    character(len=*), intent(in) :: label
+    integer(i4), allocatable :: partner(:), pside(:), part(:)
+    logical, allocatable :: lead(:)
+    integer(i4) :: npd(0:3), npairs, nfull, nm
+
+    call sd_pair(si, thr, partner, pside, lead, npairs, nfull)
+    allocate(part(max(lvl%mmsh%n_elem, 1)))
+    call sd_union_pairs(lvl%mmsh, lvl%mmsh%elm_loc_face, si, partner, pside, &
+         lead, part, nm, npd)
+    write(*, '("   [check] rank ", I0, ": sheet-diag [", A, "]: ", I0, &
+         & " pairs (", I0, " full coverage); elements with 3/2/1/0 paired ", &
+         & "directions: ", I0, "/", I0, "/", I0, "/", I0)') pe_rank, label, &
+         npairs, nfull, npd(3), npd(2), npd(1), npd(0)
+    call sd_diag_partition(lvl, label, part, nm)
+  end subroutine sd_diag_pairing
+
+  !> Diagnostic: aggregate sizes and coarse topology of one partition.
+  subroutine sd_diag_partition(lvl, label, part, nm)
+    type(amge_level_t), intent(in) :: lvl
+    character(len=*), intent(in) :: label
+    integer(i4), intent(in) :: part(:), nm
+    integer(i4), allocatable :: msz(:), dsz(:)
+    integer(i4) :: ne, e, n8, ntot
+
+    ne = lvl%mmsh%n_elem
+    allocate(msz(max(nm, 1)))
+    msz = 0
+    do e = 1, ne
+       msz(part(e)) = msz(part(e)) + 1
+    end do
+    n8 = 0
+    do e = 1, ne
+       if (msz(part(e)) .eq. 8) n8 = n8 + 1
+    end do
+    call sd_coarse_dofs(lvl, part(1:ne), nm, ntot, dsz)
+    write(*, '("   [check] rank ", I0, ": sheet-diag [", A, "]: ", I0, &
+         & " elements -> ", I0, " macroelements (", F5.1, &
+         & "% of elements in 8-element ones); fine dofs ", I0, &
+         & " -> coarse dofs ", I0, " (ratio ", F5.2, ")")') pe_rank, label, &
+         ne, nm, 100.0_rp * real(n8, rp) / real(max(ne, 1), rp), &
+         lvl%mmsh%n_verts, ntot, &
+         real(lvl%mmsh%n_verts, rp) / real(max(ntot, 1), rp)
+    call sd_stats('sheet-diag [' // label // ']: elements/macroelement', &
+         msz(1:nm))
+    call sd_stats('sheet-diag [' // label // ']: coarse dofs/macroelement', dsz)
+  end subroutine sd_diag_partition
+
+  !> Coarse dofs of a partition, counted as coarsen_level_3d does: extract
+  !! the (rank-local) macro topology, then count the macrovertices among
+  !! each macroelement's fine vertices.
+  subroutine sd_coarse_dofs(lvl, part, nm, ntot, dsz)
+    type(amge_level_t), intent(in) :: lvl
+    integer(i4), intent(in) :: part(:), nm
+    integer(i4), intent(out) :: ntot
+    integer(i4), allocatable, intent(inout) :: dsz(:)
+    type(macro_topology_t) :: topo
+    integer(i4), allocatable :: mptr(:), midx(:), fillc(:), dofs(:)
+    logical, allocatable :: markv(:)
+    integer(i4) :: e, m, a, ne
+
+    ne = lvl%mmsh%n_elem
+    call topo%init_tables(lvl%mmsh, part, nm)
+    ntot = topo%n_mv
+    allocate(mptr(nm + 1), fillc(max(nm, 1)))
+    mptr = 0
+    fillc = 0
+    do e = 1, ne
+       mptr(part(e) + 1) = mptr(part(e) + 1) + 1
+    end do
+    do m = 1, nm
+       mptr(m + 1) = mptr(m + 1) + mptr(m)
+    end do
+    allocate(midx(max(mptr(nm + 1), 1)))
+    do e = 1, ne
+       m = part(e)
+       fillc(m) = fillc(m) + 1
+       midx(mptr(m) + fillc(m)) = e
+    end do
+    allocate(markv(max(lvl%mmsh%n_verts, 1)))
+    markv = .false.
+    if (allocated(dsz)) deallocate(dsz)
+    allocate(dsz(nm))
+    do m = 1, nm
+       call macro_dof_list(lvl, midx(mptr(m) + 1 : mptr(m + 1)), markv, dofs)
+       dsz(m) = 0
+       do a = 1, size(dofs)
+          if (topo%is_mv(dofs(a))) dsz(m) = dsz(m) + 1
+       end do
+    end do
+    call topo%free()
+  end subroutine sd_coarse_dofs
+
+  !> report_size_stats without the barrier (amge_sheet_diagnostic
+  !! barriers once at the end) and tolerant of an empty array.
+  subroutine sd_stats(label, sizes)
+    character(len=*), intent(in) :: label
+    integer(i4), intent(in) :: sizes(:)
+    integer(i4), allocatable :: sorted(:)
+    real(rp) :: avg, med
+    integer(i4) :: n
+    n = size(sizes)
+    if (n .eq. 0) then
+       write(*, '("   [check] rank ", I0, ": ", A, " (n=0)")') pe_rank, label
+       return
+    end if
+    sorted = sizes
+    call sort_i4(sorted)
+    avg = real(sum(sizes), rp) / real(n, rp)
+    if (mod(n, 2) == 1) then
+       med = real(sorted((n + 1) / 2), rp)
+    else
+       med = 0.5_rp * real(sorted(n / 2) + sorted(n / 2 + 1), rp)
+    end if
+    write(*, '("   [check] rank ", I0, ": ", A, " (n=", I0, &
+         & "): min/avg/median/max = ", I0, "/", F6.2, "/", F6.2, "/", I0)') &
+         pe_rank, label, n, sorted(1), avg, med, sorted(n)
+  end subroutine sd_stats
+
+  !> Score in [0,1] -> bucket 0 (score 1) .. nbk (score 0).
+  pure function sd_bucket(score, nbk) result(b)
+    real(rp), intent(in) :: score
+    integer(i4), intent(in) :: nbk
+    integer(i4) :: b
+    b = nbk - min(nbk, max(0, nint(score * real(nbk, rp))))
+  end function sd_bucket
+
+  !> The 4 fine edges of hex e parallel to direction p, i.e. joining its
+  !! faces 2p-1 and 2p: each is the edge shared by one face of each of the
+  !! two other slot pairs. 0 where a face pair shares no edge (degenerate).
+  subroutine sd_dir_edges(mmsh, lf, e, p, pe)
+    type(macro_mesh_t), intent(in) :: mmsh
+    integer(i4), intent(in) :: lf(:,:)
+    integer(i4), intent(in) :: e, p
+    integer(i4), intent(out) :: pe(4)
+    integer(i4) :: q, r
+    pe = 0
+    if (lf(1, e) .eq. 0) return   ! not a hex
+    q = mod(p, 3) + 1
+    r = mod(p + 1, 3) + 1
+    pe(1) = sd_common_edge(mmsh, lf(2*q - 1, e), &
+         lf(2*r - 1, e))
+    pe(2) = sd_common_edge(mmsh, lf(2*q - 1, e), &
+         lf(2*r, e))
+    pe(3) = sd_common_edge(mmsh, lf(2*q, e), &
+         lf(2*r - 1, e))
+    pe(4) = sd_common_edge(mmsh, lf(2*q, e), &
+         lf(2*r, e))
+  end subroutine sd_dir_edges
+
+  !> Fine edge shared by faces fa and fb, or 0.
+  pure function sd_common_edge(mmsh, fa, fb) result(g)
+    type(macro_mesh_t), intent(in) :: mmsh
+    integer(i4), intent(in) :: fa, fb
+    integer(i4) :: g, i, j
+    g = 0
+    do i = mmsh%face_edge_ptr(fa) + 1, mmsh%face_edge_ptr(fa + 1)
+       do j = mmsh%face_edge_ptr(fb) + 1, mmsh%face_edge_ptr(fb + 1)
+          if (mmsh%face_edge_idx(i) .eq. mmsh%face_edge_idx(j)) then
+             g = mmsh%face_edge_idx(i)
+             return
+          end if
+       end do
+    end do
+  end function sd_common_edge
+
+  pure function sd_face_has_edge(mmsh, f, g) result(has)
+    type(macro_mesh_t), intent(in) :: mmsh
+    integer(i4), intent(in) :: f, g
+    logical :: has
+    integer(i4) :: i
+    has = .false.
+    do i = mmsh%face_edge_ptr(f) + 1, mmsh%face_edge_ptr(f + 1)
+       if (mmsh%face_edge_idx(i) .eq. g) then
+          has = .true.
+          return
+       end if
+    end do
+  end function sd_face_has_edge
+
+  !> The element on the other side of interior face f from e.
+  pure function sd_other(mmsh, f, e) result(o)
+    type(macro_mesh_t), intent(in) :: mmsh
+    integer(i4), intent(in) :: f, e
+    integer(i4) :: o
+    o = mmsh%face_el(1, f)
+    if (o .eq. e) o = mmsh%face_el(2, f)
+  end function sd_other
+
+  !> Local slot of face f in element e, or 0 (also for a non-hex e, whose
+  !! template row is all zeros).
+  pure function sd_slot_of(lf, e, f) result(slot)
+    integer(i4), intent(in) :: lf(:,:)
+    integer(i4), intent(in) :: e, f
+    integer(i4) :: slot
+    do slot = 1, 6
+       if (lf(slot, e) .eq. f) return
+    end do
+    slot = 0
+  end function sd_slot_of
+
+  !> Slot of the + (side=1) or - (side=2) face of a hex's direction p,
+  !! given that incidence's orientation o (+1: slot 2p is +, -1: 2p-1 is +).
+  pure function sd_side_slot(o, p, side) result(slot)
+    integer(i4), intent(in) :: o, p, side
+    integer(i4) :: slot, plus, minus
+    if (o .lt. 0) then
+       plus = 2 * p - 1
+       minus = 2 * p
+    else
+       plus = 2 * p
+       minus = 2 * p - 1
+    end if
+    slot = merge(plus, minus, side .eq. 1)
+  end function sd_side_slot
+
+  function sd_find(uf, x) result(r)
+    integer(i4), intent(inout) :: uf(:)
+    integer(i4), intent(in) :: x
+    integer(i4) :: r
+    r = x
+    do while (uf(r) .ne. r)
+       uf(r) = uf(uf(r))
+       r = uf(r)
+    end do
+  end function sd_find
+
+  subroutine sd_union(uf, a, b)
+    integer(i4), intent(inout) :: uf(:)
+    integer(i4), intent(in) :: a, b
+    integer(i4) :: ra, rb
+    ra = sd_find(uf, a)
+    rb = sd_find(uf, b)
+    if (ra .ne. rb) uf(max(ra, rb)) = min(ra, rb)
+  end subroutine sd_union
 
   ! ---- housekeeping ----
 

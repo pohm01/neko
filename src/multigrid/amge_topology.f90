@@ -82,7 +82,7 @@ module amge_topology
   implicit none
   private
   public :: macro_mesh_init_hex, macro_topology_build_next_level_owned, &
-       macro_mesh_elem_face_csr, macro_mesh_splice_ghost, derive_elm_loc_face
+       macro_mesh_elem_face_csr, macro_mesh_splice_ghost, macro_mesh_hex_loc_face
 
   !> A macroedge: an open or closed chain of vertices (local indices);
   !! chain(1) == chain(size(chain)) marks a closed loop (breakpoint at
@@ -304,6 +304,18 @@ contains
     mmsh%n_edge = ne
     mmsh%n_face = nf
     mmsh%n_elem = nelv
+    ! vert_id was allocated to the 8*nelv upper bound; trim it to the nv
+    ! entries actually set. Readers take maxval(vert_id) to size global-id
+    ! maps (glb_size in amge_utils.f90, the direct-address g2l in
+    ! macro_mesh_splice_ghost), which otherwise picks up the uninitialized
+    ! tail -- random skipped debug checks, or an arbitrarily large g2l.
+    block
+      integer(i4), allocatable :: tmp(:)
+      allocate(tmp(max(nv, 1)))
+      tmp = 0
+      tmp(1:nv) = mmsh%vert_id(1:nv)
+      call move_alloc(tmp, mmsh%vert_id)
+    end block
     call tmap_free(vmap)
     call tmap_free(emap)
     call tmap_free(fmap)
@@ -886,6 +898,7 @@ contains
     mmshC%n_elem = owned_hi - owned_lo
 
     allocate(mmshC%vert_id(max(mmshC%n_verts,1)), mmshC%shared_vtx(max(mmshC%n_verts,1)))
+    mmshC%vert_id = 0   ! the max(.,1) padding slot when n_verts == 0
     mmshC%shared_vtx = .false.
     do v = 1, n_verts_keep
        if (cidx(v) .gt. 0) then
@@ -1015,47 +1028,46 @@ contains
     end do
   end subroutine macro_mesh_elem_face_csr
 
-  !> Brick-recursion eligibility + local-slot derivation for a level's own
-  !! mesh (fine or coarse): an element qualifies only if it has exactly 6
-  !! incident faces, each bounded by exactly 4 macroedges, and those 6
-  !! faces partition into 3 pairs sharing no vertex at all.
+  !> Hex template for a level's own mesh (fine or coarse): lf(1:6, e) =
+  !! element e's faces in slot order, opposite faces in slot pairs
+  !! {1,2}/{3,4}/{5,6} (the same convention as level 0's elm_loc_face),
+  !! or an all-zero row if e is not a topological hex. nhex counts the
+  !! hex elements. Used by the dual-sheet pairing at levels >= 1, where
+  !! there is no elm_loc_face; written to a caller array rather than to
+  !! mmsh%elm_loc_face because the face-growth code takes an allocated
+  !! elm_loc_face to mean every row is valid.
   !!
-  !! The 4-macroedge check (via face_edge_ptr, i.e. size(mface%bnd_medge))
-  !! is the "clean rectangle, not an L-shape" test -- NOT a vertex count:
-  !! macro_face_t%verts is the union of every vertex of every constituent
-  !! facet in the patch (see how mf%verts is filled just above, around
-  !! "cnt = 0; do a = 1, size(mf%facet_ids)..."), so even a clean 2x2
-  !! macroface already has 9 vertices (4 corners + 4 edge-midpoints + 1
-  !! center), not 4. By the discrete turning-number argument, though, any
-  !! simple rectilinear polygon patch has exactly as many BOUNDING edges
-  !! as corners: 4 for any MxN rectangle, 6 for an L-shape, more for
-  !! anything jaggier or bordering a size-mismatched neighbor (which
-  !! forces extra boundary macrovertices/macroedges along the shared
-  !! side) -- exactly the faces that shouldn't be walked through to grow
-  !! a further brick.
-  !!
-  !! Opposite faces of a hex never share a vertex; adjacent faces always
-  !! share at least the vertices along their common edge -- so requiring
-  !! each of the 6 faces to have EXACTLY ONE zero-vertex-overlap partner
-  !! recovers the 3 opposite pairs (the relation is symmetric by
-  !! construction, so this always yields a consistent perfect matching
-  !! when it succeeds at all).
-  !!
-  !! Ineligible elements are left as all-zero-sentinel rows in
-  !! elm_loc_face -- same "never corrupt, just don't recurse there"
-  !! philosophy as grow_brick's own duplicate-abort (amge_coarsen.f90).
-  subroutine derive_elm_loc_face(mmsh)
-    type(macro_mesh_t), intent(inout) :: mmsh
+  !! An element qualifies only if
+  !!  - it has exactly 6 incident faces, each bounded by exactly 4 edges
+  !!    (face_edge_ptr; at coarse levels these are the bounding
+  !!    macroedges, i.e. size(mface%bnd_medge)). This is the "clean
+  !!    rectangle, not an L-shape" test -- NOT a vertex count: by the
+  !!    discrete turning-number argument a simple rectilinear patch has
+  !!    as many bounding edges as corners (4 for any MxN rectangle, 6 for
+  !!    an L-shape, more for anything jaggier or for a side bordering a
+  !!    size-mismatched neighbour, which forces extra macrovertices/
+  !!    macroedges along it);
+  !!  - the 6 faces bound exactly 12 distinct edges, each shared by
+  !!    exactly 2 of them, so every pair of adjacent faces meets along
+  !!    exactly one edge (what the sheet code walks across);
+  !!  - each face has exactly one other face sharing no vertex with it,
+  !!    which recovers the 3 opposite pairs (opposite faces of a hex never
+  !!    share a vertex, adjacent ones always share their common edge's).
+  subroutine macro_mesh_hex_loc_face(mmsh, lf, nhex)
+    type(macro_mesh_t), intent(in) :: mmsh
+    integer(i4), allocatable, intent(inout) :: lf(:,:)
+    integer(i4), intent(out) :: nhex
     integer(i4), allocatable :: eface_ptr(:), eface_idx(:)
-    integer(i4) :: e, ne, i, j, nf_e, slot
-    integer(i4) :: faces(6), opp(6), n_opp(6)
-    logical :: ok, placed(6)
+    integer(i4) :: e, ne, i, j, k, nf_e, slot, ned
+    integer(i4) :: faces(6), opp(6), n_opp(6), eds(24), ecnt(24)
+    logical :: ok, placed(6), found
 
     call macro_mesh_elem_face_csr(mmsh, eface_ptr, eface_idx)
     ne = mmsh%n_elem
-    if (allocated(mmsh%elm_loc_face)) deallocate(mmsh%elm_loc_face)
-    allocate(mmsh%elm_loc_face(6, ne))
-    mmsh%elm_loc_face = 0
+    if (allocated(lf)) deallocate(lf)
+    allocate(lf(6, max(ne, 1)))
+    lf = 0
+    nhex = 0
 
     do e = 1, ne
        nf_e = eface_ptr(e + 1) - eface_ptr(e)
@@ -1073,6 +1085,29 @@ contains
           end if
        end do
        if (.not. ok) cycle
+
+       ! 12 distinct edges, each on exactly 2 of the 6 faces
+       ned = 0
+       ecnt = 0
+       do i = 1, 6
+          do k = mmsh%face_edge_ptr(faces(i)) + 1, mmsh%face_edge_ptr(faces(i) + 1)
+             found = .false.
+             do j = 1, ned
+                if (eds(j) .eq. mmsh%face_edge_idx(k)) then
+                   ecnt(j) = ecnt(j) + 1
+                   found = .true.
+                   exit
+                end if
+             end do
+             if (.not. found) then
+                ned = ned + 1
+                eds(ned) = mmsh%face_edge_idx(k)
+                ecnt(ned) = 1
+             end if
+          end do
+       end do
+       if (ned .ne. 12) cycle
+       if (any(ecnt(1:12) .ne. 2)) cycle
 
        n_opp = 0
        opp = 0
@@ -1100,16 +1135,17 @@ contains
           if (placed(i)) cycle
           j = opp(i)
           slot = slot + 1
-          mmsh%elm_loc_face(2 * slot - 1, e) = faces(i)
-          mmsh%elm_loc_face(2 * slot, e) = faces(j)
+          lf(2 * slot - 1, e) = faces(i)
+          lf(2 * slot, e) = faces(j)
           placed(i) = .true.
           placed(j) = .true.
        end do
+       nhex = nhex + 1
     end do
-  end subroutine derive_elm_loc_face
+  end subroutine macro_mesh_hex_loc_face
 
   !> Do facets f1 and f2 share any vertex at all (full vertex set, not
-  !! just boundary corners)? Used by derive_elm_loc_face's opposite-face
+  !! just boundary corners)? Used by macro_mesh_hex_loc_face's opposite-face
   !! test; distinct from the boundary-edge-sharing test used elsewhere
   !! for crease detection.
   pure function faces_share_vertex(mmsh, f1, f2) result(res)
